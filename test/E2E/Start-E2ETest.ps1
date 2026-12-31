@@ -12,6 +12,7 @@ param
 
 $originalPSModulePath = $env:PSModulePath
 $primaryError = $null
+$workersDirectory = $null
 
 try
 {
@@ -87,7 +88,6 @@ if ($IsWindows) {
 }
 
 $FUNC_CLI_DIRECTORY = Join-Path $PSScriptRoot 'Azure.Functions.Cli'
-$workersDirectory = Join-Path $PSScriptRoot 'Azure.Functions.Workers'
 
 if ($CoreToolsPath)
 {
@@ -110,6 +110,7 @@ if ($CoreToolsPath)
 }
 else
 {
+    $expectedHash = $null
     if ($UseCoreToolsBuildFromIntegrationTests.IsPresent)
     {
         $versionUrl = "https://functionsintegclibuilds.blob.core.windows.net/builds/$FUNC_RUNTIME_VERSION/latest/version.txt"
@@ -118,20 +119,24 @@ else
     }
     else
     {
-        $releaseApiUrl = 'https://api.github.com/repos/Azure/azure-functions-core-tools/releases/latest'
-        $release = Invoke-RestMethod -Uri $releaseApiUrl -Headers @{ 'User-Agent' = 'azure-functions-powershell-worker' }
-        $assetNamePrefix = "Azure.Functions.Cli.$os-$arch."
-        $asset = $release.assets |
-            Where-Object { $_.name.StartsWith($assetNamePrefix) -and $_.name.EndsWith('.zip') } |
-            Select-Object -First 1
-
-        if (-not $asset)
+        # Pin the release and its .zip.sha2 checksums to avoid GitHub API rate limits on shared agents.
+        $version = '4.17.0'
+        $checksums = @{
+            'linux-arm64' = '5cac628fc65beabf8bce9119183bccb0aa5808294f596a9b7cbc839e2e68bfe6'
+            'linux-x64'   = '39a83314502804bcfb70b5a9f280ae9a1afe7fe6a6c33386a05087a2c424ecd3'
+            'osx-arm64'   = 'b5b4aa59baeddeb8b624fe604c0044134da88fcbeea6f13b1ae9109c879b1920'
+            'osx-x64'     = 'bb84cb1eb949b521c27ec7df074875ec662084ef2de4db4516dea21dfc38ec4a'
+            'win-arm64'   = 'b08f2175990e5c6cc52508ae0dfe39aa6315751151b43b908e6e435a54477699'
+            'win-x64'     = 'ef359eabe676d72544d3a729949697266f4fc63a9fd5681093eb09199c9f339b'
+            'win-x86'     = '3491f1524944da1c0a61546eb25f510ea9e7d0fd87065819b89d6a1e82945034'
+        }
+        $expectedHash = $checksums["$os-$arch"]
+        if (-not $expectedHash)
         {
-            throw "Could not find a Functions Core Tools asset matching '$assetNamePrefix*.zip' in release $($release.tag_name)."
+            throw "No pinned Functions Core Tools $version archive for '$os-$arch'."
         }
 
-        $version = $release.tag_name
-        $coreToolsDownloadURL = $asset.browser_download_url
+        $coreToolsDownloadURL = "https://github.com/Azure/azure-functions-core-tools/releases/download/$version/Azure.Functions.Cli.$os-$arch.$version.zip"
     }
 
     Write-Host 'Deleting Functions Core Tools if exists...'
@@ -141,11 +146,24 @@ else
     Write-Host "Downloading Functions Core Tools (Version: $version)..."
 
     $output = "$FUNC_CLI_DIRECTORY.zip"
-    Invoke-RestMethod -Uri $coreToolsDownloadURL -OutFile $output
+    try
+    {
+        Invoke-RestMethod -Uri $coreToolsDownloadURL -OutFile $output -ErrorAction Stop
+        if ($expectedHash -and (Get-FileHash -LiteralPath $output -Algorithm SHA256 -ErrorAction Stop).Hash -ne $expectedHash)
+        {
+            throw "SHA-256 mismatch for Functions Core Tools $version ($os-$arch)."
+        }
 
-    Write-Host 'Extracting Functions Core Tools...'
-    Expand-Archive $output -DestinationPath $FUNC_CLI_DIRECTORY
-    Remove-Item -Force $output
+        Write-Host 'Extracting Functions Core Tools...'
+        Expand-Archive $output -DestinationPath $FUNC_CLI_DIRECTORY -ErrorAction Stop
+    }
+    finally
+    {
+        if (Test-Path -LiteralPath $output)
+        {
+            Remove-Item -LiteralPath $output -Force
+        }
+    }
 
     $funcExePath = Join-Path $FUNC_CLI_DIRECTORY $FUNC_EXE_NAME
 }
@@ -161,6 +179,7 @@ if (-not $UseCoreToolsBuildFromIntegrationTests.IsPresent)
         throw "The PowerShell worker was not found at '$workerPublishDirectory'. Build it before running E2E tests."
     }
 
+    $workersDirectory = Join-Path $PSScriptRoot 'Azure.Functions.Workers'
     Remove-Item -Recurse -Force $workersDirectory -ErrorAction Ignore
     New-Item -ItemType Directory -Path "$workersDirectory/powershell/$POWERSHELL_VERSION" -Force | Out-Null
     Copy-Item -Recurse -Force "$workerPublishDirectory/*" "$workersDirectory/powershell/$POWERSHELL_VERSION"
